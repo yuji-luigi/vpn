@@ -1,3 +1,5 @@
+mod dialog;
+mod gui_install;
 mod mgmt;
 mod net;
 mod pick;
@@ -25,12 +27,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Connect (uses sudo; asks for the VPN password and the OTP)
-    Up { profile: Option<String> },
+    /// Connect (asks for admin authorization, the VPN password and the OTP)
+    Up {
+        profile: Option<String>,
+        /// Use macOS dialogs instead of terminal prompts
+        #[arg(long, requires = "profile")]
+        gui: bool,
+    },
     /// Disconnect (no root needed)
     Down,
     /// Show state, profile, utun device and VPN IP
-    Status,
+    Status { #[arg(long)] json: bool },
+    /// List available VPN profile names as JSON
+    Profiles,
+    /// Manage the macOS menu bar companion
+    Gui { #[command(subcommand)] cmd: GuiCmd },
     /// List the route lines of a profile (via VPN or bypass)
     Routes { profile: Option<String> },
     /// Add a target (and its route line)
@@ -66,19 +77,31 @@ enum Cmd {
     Reload,
 }
 
+#[derive(Subcommand)]
+enum GuiCmd {
+    /// Download and install VPN Menu in ~/Applications
+    Install {
+        /// Install from a trusted local release ZIP instead of downloading
+        #[arg(long)]
+        archive: Option<std::path::PathBuf>,
+    },
+}
+
 fn main() {
     let cli = Cli::parse();
     let r = match cli.cmd {
-        Cmd::Up { profile } => cmd_up(profile),
-        Cmd::Down => cmd_down(),
-        Cmd::Status => cmd_status(),
+        Cmd::Up { profile, gui } => with_management_lock(|| cmd_up(profile, gui)),
+        Cmd::Down => with_management_lock(cmd_down),
+        Cmd::Status { json } => cmd_status(json),
+        Cmd::Profiles => print_json(&profile::list_profiles),
+        Cmd::Gui { cmd: GuiCmd::Install { archive } } => gui_install::install(archive),
         Cmd::Routes { profile } => cmd_routes(profile),
         Cmd::Add { ip, name, desc, bypass, no_route, profile } => cmd_add(ip, name, desc, bypass, no_route, profile),
         Cmd::Edit { name, ip, rename, desc, profile } => cmd_edit(name, ip, rename, desc, profile),
         Cmd::Forget { name, profile } => cmd_forget(name, profile),
         Cmd::Pick { profile, list } => pick::run(profile, list),
         Cmd::Check { ip } => cmd_check(&ip),
-        Cmd::Reload => cmd_reload(),
+        Cmd::Reload => with_management_lock(cmd_reload),
     };
     if let Err(e) = r {
         eprintln!("vpn: {e}");
@@ -87,6 +110,35 @@ fn main() {
 }
 
 // ---------- connection helpers ----------
+
+// OpenVPN accepts only one management client. In particular, periodic status
+// checks must not take that slot while `up` is waiting for credentials.
+fn management_lock() -> Res<Option<std::fs::File>> {
+    let dir = state_dir();
+    ensure_dir_700(&dir)?;
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true)
+        .mode(0o600).open(dir.join("management.lock")).ctx("opening management lock")?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(e) => Err(format!("locking management: {e}")),
+    }
+}
+
+fn with_management_lock(f: impl FnOnce() -> Res<()>) -> Res<()> {
+    // Let a concurrent, quick status poll finish before reporting contention.
+    let deadline = Instant::now() + Duration::from_millis(300);
+    loop {
+        if let Some(_lock) = management_lock()? { return f(); }
+        if Instant::now() >= deadline { return Err("another VPN command is in progress; try again".into()); }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn print_json<T: serde::Serialize>(value: impl FnOnce() -> Res<T>) -> Res<()> {
+    println!("{}", serde_json::to_string(&value()?).ctx("encoding JSON")?);
+    Ok(())
+}
 
 /// `Ok(None)` = nothing listening (not running).
 fn connect_mgmt() -> Res<Option<Mgmt>> {
@@ -113,7 +165,7 @@ fn openvpn_bin() -> Res<&'static str> {
 }
 
 fn kill_openvpn(m: &mut Mgmt) {
-    let _ = m.send("signal SIGTERM");
+    let _ = m.command_ok("signal SIGTERM");
 }
 
 // ---------- up ----------
@@ -137,7 +189,7 @@ fn choose_profile() -> Res<Option<String>> {
     }
 }
 
-fn cmd_up(arg: Option<String>) -> Res<()> {
+fn cmd_up(arg: Option<String>, gui: bool) -> Res<()> {
     let arg = match arg {
         Some(a) => Some(a),
         None => choose_profile()?,
@@ -172,16 +224,25 @@ fn cmd_up(arg: Option<String>) -> Res<()> {
     let _ = std::fs::remove_file(&log);
     std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&log)
         .ctx(&format!("creating {}", log.display()))?;
-    eprintln!("starting openvpn with sudo (Mac password may be asked)...");
-    let st = Command::new("sudo").arg(openvpn_bin()?).args(&args).status().ctx("running sudo")?;
-    if !st.success() {
-        return Err(format!("openvpn did not start (exit {}); see {}", st.code().unwrap_or(-1), log.display()));
+    let binary = openvpn_bin()?;
+    if gui {
+        dialog::start_openvpn(binary, &args)
+            .map_err(|e| if e == "cancelled" { e } else { format!("{e}; see {}", log.display()) })?;
+    } else {
+        eprintln!("starting openvpn with sudo (Mac password may be asked)...");
+        let st = Command::new("sudo").arg(binary).args(&args).status().ctx("running sudo")?;
+        if !st.success() {
+            return Err(format!("openvpn did not start (exit {}); see {}", st.code().unwrap_or(-1), log.display()));
+        }
     }
     let mut m = wait_for_socket(&sock, &log)?;
-    std::fs::write(profile_file(), format!("{}\n", p.name)).ctx("writing state")?;
-    m.send("state on")?;
-    m.send("hold release")?;
-    match handshake(&mut m, &p) {
+    let result = (|| {
+        std::fs::write(profile_file(), format!("{}\n", p.name)).ctx("writing state")?;
+        m.send("state on")?;
+        m.send("hold release")?;
+        handshake(&mut m, &p, gui)
+    })();
+    match result {
         Ok(state) => {
             save_applied(&p)?;
             print_status_from(&state, &p.name);
@@ -211,12 +272,13 @@ fn wait_for_socket(sock: &std::path::Path, log: &std::path::Path) -> Res<Mgmt> {
 
 struct Creds { user: String, secret: String, save: Option<(String, String)> }
 
-fn gather_creds(p: &Profile, challenge: &Option<(u32, String)>) -> Res<Creds> {
+fn gather_creds(p: &Profile, challenge: &Option<(u32, String)>, gui: bool) -> Res<Creds> {
     let mut cfg = Config::load()?;
     let user = match cfg.username(&p.name) {
         Some(u) => u,
         None => {
-            let u = prompt(&format!("VPN login name for {} (the VPN account name, usually not your email): ", p.name))?;
+            let label = format!("VPN login name for {} (the VPN account name, usually not your email): ", p.name);
+            let u = if gui { dialog::input(&label, false)?.trim().to_string() } else { prompt(&label)? };
             if u.is_empty() { return Err("empty username".into()); }
             cfg.set_username(&p.name, &u);
             cfg.save()?;
@@ -230,16 +292,20 @@ fn gather_creds(p: &Profile, challenge: &Option<(u32, String)>) -> Res<Creds> {
             (pw, None)
         }
         None => {
-            let pw = rpassword::prompt_password(format!("VPN password for {user}: ")).ctx("reading password")?;
-            let save = confirm("Save this VPN password in the macOS Keychain (next time only the code is asked)?", false)?
-                .then(|| (acct.clone(), pw.clone()));
+            let label = format!("VPN password for {user}: ");
+            let pw = if gui { dialog::input(&label, true)? } else { rpassword::prompt_password(label).ctx("reading password")? };
+            let save = if gui { dialog::save_password()? }
+                else { confirm("Save this VPN password in the macOS Keychain (next time only the code is asked)?", false)? };
+            let save = save.then(|| (acct.clone(), pw.clone()));
             (pw, save)
         }
     };
     let (otp, flag) = match challenge {
         Some((flag, text)) => {
             let label = format!("{text} (6 digits): ");
-            let o = if flag & 1 != 0 { prompt(&label)? } else { rpassword::prompt_password(label).ctx("reading code")? };
+            let o = if gui { dialog::input(&label, flag & 1 == 0)? }
+                else if flag & 1 != 0 { prompt(&label)? }
+                else { rpassword::prompt_password(label).ctx("reading code")? };
             let o = o.trim().to_string();
             if o.len() != 6 || !o.bytes().all(|b| b.is_ascii_digit()) {
                 return Err("the code must be 6 digits".into());
@@ -252,7 +318,7 @@ fn gather_creds(p: &Profile, challenge: &Option<(u32, String)>) -> Res<Creds> {
 }
 
 /// Drive the management dialog until CONNECTED.
-fn handshake(m: &mut Mgmt, p: &Profile) -> Res<mgmt::State> {
+fn handshake(m: &mut Mgmt, p: &Profile, gui: bool) -> Res<mgmt::State> {
     let mut deadline = Instant::now() + Duration::from_secs(30);
     let mut pending_save: Option<(String, String)> = None;
     let mut last = String::new();
@@ -264,7 +330,7 @@ fn handshake(m: &mut Mgmt, p: &Profile) -> Res<mgmt::State> {
         if let Some(rest) = line.strip_prefix(">PASSWORD:") {
             match mgmt::parse_password_line(rest) {
                 PasswordReq::Auth { challenge } => {
-                    let c = gather_creds(p, &challenge)?;
+                    let c = gather_creds(p, &challenge, gui)?;
                     m.send(&format!("username \"Auth\" {}", mgmt::quote(&c.user)?))?;
                     m.send(&format!("password \"Auth\" {}", mgmt::quote(&c.secret)?))?;
                     pending_save = c.save;
@@ -369,18 +435,25 @@ fn print_status_from(s: &mgmt::State, profile: &str) {
     }
 }
 
-fn cmd_status() -> Res<()> {
+fn cmd_status(json: bool) -> Res<()> {
+    let busy = || {
+        if json { print_json(|| Ok(serde_json::json!({"state": "busy"}))) }
+        else { println!("busy: another VPN command is in progress; try again in a moment"); Ok(()) }
+    };
+    let Some(_lock) = management_lock()? else { return busy() };
     let Some(mut m) = connect_mgmt()? else {
+        if json { return print_json(|| Ok(serde_json::json!({"state": "disconnected"}))); }
         println!("not running");
         return Ok(());
     };
-    // openvpn's management socket serves one client at a time: while `vpn up` is
-    // still connecting it holds the socket and our `state` gets no reply.
     match m.current_state() {
-        Ok(s) => print_status_from(&s, &saved_profile()),
-        Err(_) => println!("busy: openvpn is running (profile {}), but another vpn (probably `up`) is using it. Try again in a moment.", saved_profile()),
+        Ok(s) if json => print_json(|| Ok(serde_json::json!({
+            "state": if s.name == "CONNECTED" && s.desc == "SUCCESS" { "connected" } else { "transitioning" },
+            "detail": s.name, "profile": saved_profile(), "vpn_ip": s.local_ip,
+        }))),
+        Ok(s) => { print_status_from(&s, &saved_profile()); Ok(()) }
+        Err(_) => busy(),
     }
-    Ok(())
 }
 
 // ---------- routes / check ----------
