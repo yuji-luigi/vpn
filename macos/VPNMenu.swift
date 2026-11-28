@@ -18,7 +18,9 @@ private enum CLI {
         .appendingPathComponent(".local/bin/vpn")
 
     static var canInstall: Bool {
-        !FileManager.default.isExecutableFile(atPath: installedCLI.path)
+        // Finder-launched apps don't necessarily inherit the shell's Homebrew PATH.
+        let paths = [installedCLI.path, "/opt/homebrew/bin/vpn", "/usr/local/bin/vpn"]
+        return !paths.contains { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     static func install() throws {

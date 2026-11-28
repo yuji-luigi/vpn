@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const REPO: &str = "yuji-luigi/vpn";
+const RELEASES: &str = "https://github.com/yuji-luigi/homebrew-tap/releases";
 const APP: &str = "VPN Menu.app";
 const BUNDLE_ID: &str = "com.yuji-luigi.vpn.menu";
 
@@ -33,29 +33,45 @@ fn download(dir: &Path) -> Res<PathBuf> {
         "x86_64" => "x86_64",
         _ => return Err("no VPN Menu release for this architecture".into()),
     };
+    let version = env!("CARGO_PKG_VERSION");
     let asset = format!("vpn-menu-macos-{arch}.zip");
-    let status = Command::new("gh")
-        .args(["release", "download", "--repo", REPO, "--pattern", &asset, "--dir"])
-        .arg(dir)
+    let url = format!("{RELEASES}/download/vpn-v{version}/{asset}");
+    let archive = dir.join(asset);
+    let status = Command::new("/usr/bin/curl")
+        .args([
+            "-q",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-time",
+            "180",
+            "--output",
+        ])
+        .arg(&archive)
+        .arg(&url)
         .status()
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => "GitHub CLI required: brew install gh, then gh auth login (use an account with access to yuji-luigi/vpn)".into(),
-            _ => format!("running GitHub CLI: {e}"),
-        })?;
+        .ctx("downloading VPN Menu")?;
     if !status.success() {
         return Err(format!(
-            "could not download {asset}; check `gh auth status` and https://github.com/{REPO}/releases"
+            "could not download the matching VPN Menu release: {url}"
         ));
     }
-    Ok(dir.join(asset))
+    Ok(archive)
 }
 
 pub fn install(archive: Option<PathBuf>) -> Res<()> {
     let applications = home().join("Applications");
     let destination = applications.join(APP);
-    if exists(&destination)? {
-        already_installed(&destination);
-        return Ok(());
+    for candidate in [&destination, &Path::new("/Applications").join(APP)] {
+        if exists(candidate)? {
+            already_installed(candidate);
+            return Ok(());
+        }
     }
     fs::create_dir_all(&applications).ctx("creating ~/Applications")?;
     let output = Command::new("/usr/bin/mktemp")

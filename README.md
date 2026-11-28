@@ -5,20 +5,24 @@ management interface (unix socket), so there are no secrets in files or on comma
 
 ## Install either one first
 
-Download the matching ZIP from [GitHub Releases](https://github.com/yuji-luigi/vpn/releases) (sign in with an account
-that can access this private repo). `arm64` is for Apple Silicon. The menu app requires macOS 13 or later;
-both tools need Homebrew OpenVPN and your `~/vpn/*.ovpn` profile to connect.
+Install either package on **Apple Silicon** through the public Homebrew tap:
 
-- **CLI first:** unzip `vpn-cli-macos-arm64.zip` and place `vpn` in `~/.local/bin` (put that directory on your
-  `PATH`, or call `~/.local/bin/vpn`). Run `brew install gh` and `gh auth login` if needed, then
-  `vpn gui install`. It downloads VPN Menu to `~/Applications` without replacing an existing app.
-  Launch it with `open "$HOME/Applications/VPN Menu.app"`.
-- **App first:** unzip `vpn-menu-macos-arm64.zip`, move `VPN Menu.app` to `~/Applications`, and open it.
-  It works on its own. Click **Install CLI…** in the shield menu to copy its bundled CLI to `~/.local/bin/vpn`
-  without downloading anything. It will not overwrite a file or symlink there.
+```sh
+brew install yuji-luigi/tap/vpn
+brew install --cask yuji-luigi/tap/vpn-menu
+```
 
-The release app is ad-hoc signed, not notarized. For a browser download, macOS may block the first launch.
-If you trust the GitHub release you downloaded, use **System Settings → Privacy & Security → Open Anyway**.
+The menu app requires macOS 13 or later. Both packages install Homebrew OpenVPN as a dependency; you
+supply your own trusted `~/vpn/*.ovpn` profile. The app bundles a CLI, so it doesn't require the formula.
+If the CLI is not already installed, **Install CLI…** in the shield menu copies the bundled executable to
+`~/.local/bin/vpn` without overwriting an existing file or symlink.
+
+Instead of using the cask, you can run `vpn gui install` to download the matching menu app into
+`~/Applications` without GitHub sign-in. Or get the ZIPs from [public release downloads](https://github.com/yuji-luigi/homebrew-tap/releases).
+Pick one app install method to avoid having two copies.
+
+The release app is ad-hoc signed, not notarized. macOS may block the first launch. If you trust the
+release, use **System Settings → Privacy & Security → Open Anyway**.
 For an offline install from a trusted release ZIP, use `vpn gui install --archive /path/to/vpn-menu-macos-arm64.zip`.
 
 ## Commands
@@ -75,4 +79,4 @@ lines = bypass (use `add --bypass`; the picker follows whichever kind the profil
 - Only directive lines outside inline `<ca>/<cert>/<key>` blocks are parsed or printed; rewrites keep every other byte.
 - `add` refuses Tailscale 100.64/10, LAN, loopback, link-local and the profile's `remote` server IPs.
 - Never run `up`/`reload` from an agent (needs the Mac password, VPN password, OTP).
-- `openvpn` runs with `--script-security 1`: a profile's `up`/`down` scripts do not run as root.
+- Only use `.ovpn` profiles you trust. OpenVPN reads the profile with admin privileges. `--script-security 1` limits script execution but is not a sandbox.
